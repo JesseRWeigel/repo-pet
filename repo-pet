@@ -1,0 +1,869 @@
+#!/usr/bin/env python3
+"""repo-pet: a small creature that lives in your status line and reacts to git activity.
+
+Design constraints, in order of importance:
+
+1. It must never break a shell. Any unexpected condition prints nothing and exits 0.
+2. It must never block. Every subprocess call draws from one wall-clock budget
+   (REPO_PET_TIMEOUT_MS, default 1200 ms for the whole run). When the budget runs out
+   the pet gives up and prints nothing.
+3. It must be fast. A status line runs on every prompt, so the process budget is under
+   50 ms including interpreter startup. Heavy stdlib modules are imported lazily and
+   several signals are read straight off the filesystem instead of by spawning git.
+4. Its mood must be legible. Every mood comes from a documented rule in MOODS below,
+   evaluated in order, first match wins. `repo-pet --why` prints the rule that fired.
+
+No third-party dependencies, no network, no GPU.
+"""
+
+import os
+import sys
+import time
+
+VERSION = "1.0.0"
+
+# ---------------------------------------------------------------------------
+# Mood table. Order is precedence: the first rule whose predicate is true wins.
+# Keep this table and the one in README.md in sync; test_repo_pet.py asserts it.
+# Faces use only Latin-1 and Greek characters that exist in every common terminal
+# font, and every glyph is single width. --ascii falls back to pure ASCII.
+# ---------------------------------------------------------------------------
+MOODS = [
+    # (name, unicode face, ascii face, color, the rule that selects it)
+    ("newborn", "(·_·)", "(._.)", "dim", "repository has no commits yet"),
+    ("conflicted", "(×_×)", "(x_x)", "red", "unmerged paths in the work tree"),
+    ("tangled", "(@_@)", "(@_@)", "red", "a rebase, merge, cherry-pick, revert, or bisect is in progress"),
+    ("adrift", "(°_°)", "(o_O)", "blue", "detached HEAD"),
+    ("dizzy", "(*_*)", "(*_*)", "red", "this branch stopped being a descendant of the tip last seen, within 5 minutes"),
+    ("sick", "(·~·)", "(.~.)", "red", "uncommitted changes and no commit for 7 days"),
+    ("buried", "(>_<)", "(>_<)", "yellow", "20 or more changed files"),
+    ("glum", "(T_T)", "(T_T)", "red", "recorded test result is a failure"),
+    ("ecstatic", "(^ω^)", "(^o^)", "green", "recorded test pass and a clean tree"),
+    ("hoarding", "(¬_¬)", "(-_-;)", "yellow", "3 or more stash entries"),
+    ("curious", "(o_o)", "(o_o)", "blue", "branch is behind its upstream"),
+    ("anxious", "(;_;)", "(;_;)", "red", "5 or more unpushed commits"),
+    ("nervous", "(·_·;)", "(._.;)", "yellow", "uncommitted changes on the default branch"),
+    ("eager", "(^_^)", "(^_^)", "blue", "1 to 4 unpushed commits"),
+    ("working", "(·o·)", "(.o.)", "yellow", "uncommitted changes"),
+    ("fed", "(·ω·)", "(.w.)", "green", "clean tree, commit within the last hour"),
+    ("sleepy", "(-_-)", "(-_-)", "dim", "clean tree, no commit for 3 days"),
+    ("content", "(·-·)", "(.-.)", "green", "clean tree, last commit between 1 hour and 3 days ago"),
+]
+
+MOOD_INDEX = {m[0]: m for m in MOODS}
+
+COLORS = {
+    "red": "\033[31m",
+    "green": "\033[32m",
+    "yellow": "\033[33m",
+    "blue": "\033[36m",
+    "dim": "\033[2m",
+}
+RESET = "\033[0m"
+
+DEFAULT_BRANCH_NAMES = ("main", "master", "trunk", "default")
+
+# Half-finished operations, as they appear inside a worktree's git directory.
+# These live in the per-worktree git dir, not in the shared common dir.
+IN_PROGRESS_FILES = (
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("BISECT_LOG", "bisect"),
+)
+
+
+def env_int(name, default):
+    try:
+        return int(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
+def thresholds():
+    """Tunable thresholds. Env overrides exist mostly so the test suite can be fast."""
+    return {
+        "sick_secs": env_int("REPO_PET_SICK_SECS", 7 * 86400),
+        "buried_files": env_int("REPO_PET_BURIED_FILES", 20),
+        "hoard_stash": env_int("REPO_PET_HOARD_STASH", 3),
+        "dizzy_secs": env_int("REPO_PET_DIZZY_SECS", 300),
+        "anxious_ahead": env_int("REPO_PET_ANXIOUS_AHEAD", 5),
+        "fed_secs": env_int("REPO_PET_FED_SECS", 3600),
+        "sleepy_secs": env_int("REPO_PET_SLEEPY_SECS", 3 * 86400),
+        "tests_secs": env_int("REPO_PET_TESTS_SECS", 86400),
+        "ttl_ms": env_int("REPO_PET_TTL_MS", 2000),
+        "timeout_ms": env_int("REPO_PET_TIMEOUT_MS", 1200),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Repository discovery, done without spawning git so that a non-repo directory
+# costs nothing and a missing git binary is never even reached.
+# ---------------------------------------------------------------------------
+
+def ceilings():
+    """Directories the upward search must not reach, per git's GIT_CEILING_DIRECTORIES."""
+    raw = os.environ.get("GIT_CEILING_DIRECTORIES")
+    if not raw:
+        return ()
+    out = []
+    for entry in raw.split(os.pathsep):
+        entry = entry.strip()
+        if entry and os.path.isabs(entry):
+            out.append(os.path.normpath(entry))
+    return tuple(out)
+
+
+def looks_like_git_dir(dot):
+    """Reject a directory named .git that is not actually a git directory.
+
+    An empty `.git` directory is a real thing to trip over: a stray one at /tmp made an
+    earlier version of this script treat every temp directory as a broken repository.
+    git validates the layout before believing it, so this does too.
+    """
+    return (
+        os.path.isfile(os.path.join(dot, "HEAD"))
+        and os.path.isdir(os.path.join(dot, "objects"))
+        and os.path.isdir(os.path.join(dot, "refs"))
+    )
+
+
+def discover(start):
+    """Return (worktree_root, git_dir) or None if start is not inside a work tree."""
+    path = os.path.abspath(start)
+    stop = ceilings()
+    while True:
+        if path in stop:
+            return None
+        dot = os.path.join(path, ".git")
+        if os.path.isdir(dot):
+            if looks_like_git_dir(dot):
+                return path, dot
+            # Not a git directory after all. Keep walking up, as git does.
+        elif os.path.isfile(dot):
+            # Linked worktree or submodule: ".git" is a file holding "gitdir: <path>".
+            with open(dot, "r", encoding="utf-8", errors="replace") as fh:
+                first = fh.readline().strip()
+            if first.startswith("gitdir:"):
+                target = first[7:].strip()
+                if not os.path.isabs(target):
+                    target = os.path.join(path, target)
+                return path, os.path.normpath(target)
+            return None
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+
+
+def common_dir(git_dir):
+    """The shared .git directory, which differs from git_dir inside a linked worktree."""
+    marker = os.path.join(git_dir, "commondir")
+    if os.path.isfile(marker):
+        with open(marker, "r", encoding="utf-8", errors="replace") as fh:
+            rel = fh.readline().strip()
+        if rel:
+            if not os.path.isabs(rel):
+                rel = os.path.join(git_dir, rel)
+            return os.path.normpath(rel)
+    return git_dir
+
+
+def read_text(path, limit=65536):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(limit)
+    except OSError:
+        return None
+
+
+class Budget:
+    """One wall-clock allowance shared by every subprocess this run may spawn.
+
+    A per-call timeout is not enough on its own: three calls of two seconds each is
+    still a six second stall in front of a prompt. Every git call asks the budget how
+    much time is left, and once it is gone no further process is started at all.
+    """
+
+    def __init__(self, total_secs):
+        self.total = max(0.0, total_secs)
+        self.deadline = time.monotonic() + self.total
+        self.exhausted = False
+
+    def left(self):
+        return self.deadline - time.monotonic()
+
+
+def git(root, args, budget):
+    """Run git inside the budget.
+
+    Returns (returncode, stdout, failure). `failure` is None when git ran to completion,
+    "timeout" when the budget killed it, and "unavailable" when it could not be started.
+    Collapsing those three into one value is what makes a status tool lie later, so they
+    stay separate all the way to the message the user sees.
+    """
+    remaining = budget.left()
+    if remaining <= 0.0:
+        budget.exhausted = True
+        return None, "", "timeout"
+
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks"] + args,
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=remaining,
+        )
+    except subprocess.TimeoutExpired:
+        budget.exhausted = True
+        return None, "", "timeout"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, "", "unavailable"
+    return proc.returncode, proc.stdout.decode("utf-8", "replace"), None
+
+
+# ---------------------------------------------------------------------------
+# Signals read straight off the filesystem
+# ---------------------------------------------------------------------------
+
+def stash_depth(common):
+    body = read_text(os.path.join(common, "logs", "refs", "stash"))
+    if not body:
+        return 0
+    return sum(1 for line in body.splitlines() if line.strip())
+
+
+def in_progress(git_dir):
+    """Name the operation git has half-finished in this worktree, or return None."""
+    if os.path.isdir(os.path.join(git_dir, "rebase-merge")):
+        return "rebase"
+    if os.path.isdir(os.path.join(git_dir, "rebase-apply")):
+        # "git am" and "git rebase --apply" share this directory.
+        if os.path.isfile(os.path.join(git_dir, "rebase-apply", "applying")):
+            return "am"
+        return "rebase"
+    for name, label in IN_PROGRESS_FILES:
+        if os.path.exists(os.path.join(git_dir, name)):
+            return label
+    return None
+
+
+def default_branch(common):
+    """Best effort default branch name, read from disk rather than from git."""
+    head = read_text(os.path.join(common, "refs", "remotes", "origin", "HEAD"), 512)
+    if head:
+        first = head.splitlines()[0].strip()
+        if first.startswith("ref:"):
+            return first.split("/")[-1]
+    return None
+
+
+def cached_test_result(common, limits, now):
+    """Returns 'pass', 'fail', or None. None means 'no fresh result', not 'passed'."""
+    body = read_text(os.path.join(common, "repo-pet-tests"), 256)
+    if not body:
+        return None
+    parts = body.split()
+    if len(parts) < 2 or parts[0] not in ("pass", "fail"):
+        return None
+    try:
+        stamp = float(parts[1])
+    except ValueError:
+        return None
+    # max(0, ...) because a clock nudge must not make a marker look like it is from
+    # the future and therefore fresh forever. A budget of 0 disables the feature.
+    if max(0.0, now - stamp) >= limits["tests_secs"]:
+        return None
+    return parts[0]
+
+
+def parse_status(text):
+    oid, branch, ahead, behind, upstream = None, None, 0, 0, None
+    staged = unstaged = untracked = conflicts = 0
+    for line in text.splitlines():
+        if line.startswith("# branch.oid "):
+            oid = line[13:].strip()
+        elif line.startswith("# branch.head "):
+            branch = line[14:].strip()
+        elif line.startswith("# branch.upstream "):
+            upstream = line[18:].strip()
+        elif line.startswith("# branch.ab "):
+            for token in line[12:].split():
+                try:
+                    if token.startswith("+"):
+                        ahead = int(token[1:])
+                    elif token.startswith("-"):
+                        behind = int(token[1:])
+                except ValueError:
+                    pass
+        elif line[:1] == "u":
+            conflicts += 1
+        elif line[:1] == "?":
+            untracked += 1
+        elif line[:1] in ("1", "2"):
+            # Format: "1 XY ..." where X is the staged status and Y the unstaged one.
+            fields = line.split(" ", 2)
+            code = fields[1] if len(fields) > 1 else ".."
+            if code[:1] not in (".", ""):
+                staged += 1
+            if code[1:2] not in (".", ""):
+                unstaged += 1
+    return {
+        "oid": oid,
+        "branch": branch,
+        "upstream": upstream,
+        "ahead": ahead,
+        "behind": behind,
+        "staged": staged,
+        "unstaged": unstaged,
+        "untracked": untracked,
+        "conflicts": conflicts,
+        "dirty": staged + unstaged + untracked + conflicts,
+    }
+
+
+def state_home():
+    override = os.environ.get("REPO_PET_HOME")
+    if override:
+        return override
+    base = os.environ.get("XDG_CACHE_HOME")
+    if not base:
+        home = os.path.expanduser("~")
+        if not home or home == "~":
+            import tempfile
+
+            home = tempfile.gettempdir()
+        base = os.path.join(home, ".cache")
+    return os.path.join(base, "repo-pet")
+
+
+def key_for(root):
+    import hashlib
+
+    return hashlib.sha1(os.path.abspath(root).encode("utf-8")).hexdigest()[:16]
+
+
+def load_state(path):
+    """State is one 'key value' pair per line. No json, to keep startup cheap."""
+    out = {}
+    body = read_text(path, 4096)
+    if not body:
+        return out
+    for line in body.splitlines():
+        if " " in line:
+            k, v = line.split(" ", 1)
+            out[k] = v.strip()
+    return out
+
+
+def save_state(path, state):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".%d.tmp" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for k, v in sorted(state.items()):
+                fh.write("%s %s\n" % (k, v))
+        os.replace(tmp, path)
+    except OSError:
+        pass  # A status line must not care that its cache directory is unwritable.
+
+
+def gather(root, git_dir, limits, now, budget=None):
+    """Collect every signal the mood table reads.
+
+    Returns a dict of signals, or one of the strings in FAILURES when git could not be
+    trusted to answer. The caller turns any failure into silence, but keeps the reason
+    so that `--why` can say which one it was.
+    Spawns git twice on the common path, three times just after HEAD moves.
+    """
+    if budget is None:
+        budget = Budget(limits["timeout_ms"] / 1000.0)
+    common = common_dir(git_dir)
+    code, text, fail = git(root, ["status", "--porcelain=v2", "--branch", "--no-renames"], budget)
+    if fail:
+        return fail
+    if code != 0:
+        return "refused"  # git ran and declined to report on this directory
+    sig = parse_status(text)
+    sig["root"] = root
+    sig["has_commits"] = bool(sig["oid"]) and sig["oid"] != "(initial)"
+    sig["detached"] = sig["branch"] == "(detached)"
+    sig["in_progress"] = in_progress(git_dir)
+
+    if sig["has_commits"]:
+        code, out, _ = git(root, ["log", "-1", "--format=%ct"], budget)
+        stamp = out.strip()
+        sig["last_commit_ts"] = float(stamp) if (code == 0 and stamp.isdigit()) else None
+    else:
+        sig["last_commit_ts"] = None
+    sig["age"] = (now - sig["last_commit_ts"]) if sig["last_commit_ts"] else None
+
+    dflt = default_branch(common)
+    if dflt is not None:
+        sig["on_default"] = sig["branch"] == dflt
+    else:
+        sig["on_default"] = sig["branch"] in DEFAULT_BRANCH_NAMES
+    sig["default_branch"] = dflt
+
+    sig["stash"] = stash_depth(common)
+    sig["tests"] = cached_test_result(common, limits, now)
+    sig["rewritten"] = detect_rewrite(root, sig, limits, now, budget)
+    sig["timed_out"] = budget.exhausted
+    return sig
+
+
+def detect_rewrite(root, sig, limits, now, budget):
+    """True when this branch's tip stopped being a descendant of the tip we last saw.
+
+    Force push, reset --hard backwards, amend, and rebase all land here. Moving to a
+    different branch does not, because the remembered tip is keyed by branch name, and
+    a plain checkout of a sibling branch is not a rewrite of anything. The ancestry
+    check only runs when the tip of the same branch actually moved, so the common path
+    stays at two git calls.
+    """
+    path = os.path.join(state_home(), "state-" + key_for(root))
+    state = load_state(path)
+    head = sig["oid"]
+    branch = sig["branch"] or "(unknown)"
+    prev_branch = state.get("branch")
+    prev = state.get("head")
+    rewrote_at = state.get("rewritten_at")
+    changed = False
+
+    same_branch = prev_branch == branch and not sig["detached"]
+    if head and prev and same_branch and prev != head:
+        code, _, ancestry_failed = git(root, ["merge-base", "--is-ancestor", prev, head], budget)
+        if not ancestry_failed and code != 0:
+            # prev is gone or no longer reachable: history moved sideways.
+            rewrote_at = "%d" % now
+        changed = True
+    elif head and (not prev or not same_branch):
+        changed = True
+
+    if head:
+        state["head"] = head
+        state["branch"] = branch
+    if rewrote_at:
+        state["rewritten_at"] = rewrote_at
+    last_seen = state.get("seen")
+    try:
+        stale = (now - float(last_seen)) > 60 if last_seen else True
+    except ValueError:
+        stale = True
+    if changed or stale:
+        state["seen"] = "%d" % now
+        save_state(path, state)
+
+    if not rewrote_at:
+        return False
+    try:
+        return max(0.0, now - float(rewrote_at)) < limits["dizzy_secs"]
+    except ValueError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Mood selection
+# ---------------------------------------------------------------------------
+
+def classify(sig, limits):
+    """Return a mood name from MOODS. Rules are evaluated top to bottom."""
+    dirty = sig["dirty"]
+    age = sig["age"]
+    # --- classify-start (verify.sh mutates this marker to prove the tests bite) ---
+    if not sig["has_commits"]:
+        return "newborn"
+    if sig["conflicts"] > 0:
+        return "conflicted"
+    if sig["in_progress"]:
+        return "tangled"
+    if sig["detached"]:
+        return "adrift"
+    if sig["rewritten"]:
+        return "dizzy"
+    if dirty > 0 and age is not None and age >= limits["sick_secs"]:
+        return "sick"
+    if dirty >= limits["buried_files"]:
+        return "buried"
+    if sig["tests"] == "fail":
+        return "glum"
+    if sig["tests"] == "pass" and dirty == 0:
+        return "ecstatic"
+    if sig["stash"] >= limits["hoard_stash"]:
+        return "hoarding"
+    if sig["behind"] > 0:
+        return "curious"
+    if sig["ahead"] >= limits["anxious_ahead"]:
+        return "anxious"
+    if dirty > 0 and sig["on_default"]:
+        return "nervous"
+    if sig["ahead"] > 0:
+        return "eager"
+    if dirty > 0:
+        return "working"
+    if age is not None and age < limits["fed_secs"]:
+        return "fed"
+    if age is not None and age >= limits["sleepy_secs"]:
+        return "sleepy"
+    return "content"
+    # --- classify-end ---
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+def want_ascii(explicit):
+    if explicit is not None:
+        return explicit
+    if os.environ.get("REPO_PET_ASCII"):
+        return True
+    enc = (getattr(sys.stdout, "encoding", None) or "").lower()
+    return enc not in ("utf-8", "utf8", "utf_8")
+
+
+def want_color(mode):
+    if mode == "never" or os.environ.get("NO_COLOR"):
+        return False
+    if mode == "always" or os.environ.get("REPO_PET_COLOR"):
+        return True
+    return bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+
+def render(mood, ascii_mode, color, label):
+    name, uni, asc, hue, _ = MOOD_INDEX[mood]
+    face = asc if ascii_mode else uni
+    text = "%s %s" % (face, name) if label else face
+    if color:
+        return "%s%s%s" % (COLORS.get(hue, ""), text, RESET)
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Input: Claude Code passes JSON on stdin, a shell prompt passes nothing.
+# ---------------------------------------------------------------------------
+
+def dir_from_stdin():
+    """Read Claude Code's status-line JSON if it is already waiting on stdin.
+
+    Bounded by a short select() so that an inherited pipe which never produces data
+    cannot stall a prompt. Returning None just means "use the process cwd".
+    """
+    if os.environ.get("REPO_PET_STDIN") == "0":
+        return None
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return None
+        import select
+
+        ready, _, _ = select.select([0], [], [], 0.02)
+        if not ready:
+            return None
+        raw = os.read(0, 65536)
+        if not raw:
+            return None
+        import json
+
+        payload = json.loads(raw.decode("utf-8", "replace"))
+        if not isinstance(payload, dict):
+            return None
+        workspace = payload.get("workspace")
+        if isinstance(workspace, dict):
+            for key in ("current_dir", "project_dir"):
+                value = workspace.get(key)
+                if isinstance(value, str) and value:
+                    return value
+        cwd = payload.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            return cwd
+    except Exception:
+        return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+USAGE = """repo-pet %s, a status-line creature that reacts to git activity.
+
+usage: repo-pet [options]
+       repo-pet tests pass|fail|clear [--dir PATH]
+
+options:
+  --dir PATH        inspect PATH instead of the current directory
+  --ascii           ASCII-only face (also REPO_PET_ASCII=1)
+  --unicode         force the Unicode face
+  --face-only       print the face without the mood word
+  --color MODE      always | never | auto (default auto: on when stdout is a tty)
+  --no-cache        skip the short-lived result cache
+  --why             print face, mood, and the rule that fired
+  --json            print every signal and the chosen mood as JSON
+  --bench [N]       time N runs of the full signal gathering (default 20)
+  --moods           print the mood table
+  --version, --help
+
+Outside a git work tree, repo-pet prints nothing and exits 0. `--why` says so out loud.
+Claude Code statusLine JSON on stdin is understood. See README.md for setup.
+""" % VERSION
+
+
+def cmd_tests(argv):
+    """Record a test outcome so the pet can react to it. Cheap for a test hook to call."""
+    if not argv:
+        sys.stderr.write("usage: repo-pet tests pass|fail|clear [--dir PATH]\n")
+        return 2
+    action = argv[0]
+    target = os.getcwd()
+    rest = argv[1:]
+    if rest and rest[0] == "--dir" and len(rest) > 1:
+        target = rest[1]
+    found = discover(target)
+    if not found:
+        sys.stderr.write("repo-pet: not a git work tree: %s\n" % target)
+        return 1
+    root, git_dir = found
+    marker = os.path.join(common_dir(git_dir), "repo-pet-tests")
+    if action == "clear":
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
+        return 0
+    if action not in ("pass", "fail"):
+        sys.stderr.write("repo-pet: expected pass, fail, or clear\n")
+        return 2
+    try:
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write("%s %d\n" % (action, time.time()))
+    except OSError as exc:
+        sys.stderr.write("repo-pet: could not record result: %s\n" % exc)
+        return 1
+    return 0
+
+
+def cmd_moods(ascii_mode):
+    rows = [("mood", "face", "rule")]
+    rows += [(m[0], (m[2] if ascii_mode else m[1]), m[4]) for m in MOODS]
+    width = max(len(r[0]) for r in rows)
+    for name, face, rule in rows:
+        sys.stdout.write("%-*s  %-7s %s\n" % (width, name, face, rule))
+    return 0
+
+
+def cmd_bench(root, git_dir, limits, runs):
+    samples = []
+    for _ in range(runs):
+        start = time.perf_counter()
+        gather(root, git_dir, limits, time.time())
+        samples.append((time.perf_counter() - start) * 1000.0)
+    samples.sort()
+    sys.stdout.write(
+        "gather over %d runs: median %.1f ms  min %.1f ms  max %.1f ms\n"
+        % (runs, samples[len(samples) // 2], samples[0], samples[-1])
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Cache. The stored line carries a fingerprint of the git directory alongside the
+# timestamp, so a commit or a staging change shows up immediately instead of waiting
+# out the TTL, while an ordinary prompt redraw still costs two stat calls.
+# ---------------------------------------------------------------------------
+
+def fingerprint(git_dir):
+    parts = []
+    for name in ("index", "HEAD"):
+        try:
+            parts.append("%d" % os.stat(os.path.join(git_dir, name)).st_mtime_ns)
+        except OSError:
+            parts.append("0")
+    return "-".join(parts)
+
+
+def read_cache(path, git_dir, now, ttl_ms):
+    body = read_text(path, 256)
+    if not body:
+        return None
+    parts = body.split()
+    if len(parts) != 4 or parts[0] != "v2" or parts[3] not in MOOD_INDEX:
+        return None
+    if parts[2] != fingerprint(git_dir):
+        return None
+    try:
+        if (now - float(parts[1])) * 1000.0 >= ttl_ms:
+            return None
+    except ValueError:
+        return None
+    return parts[3]
+
+
+def save_cache(path, git_dir, now, mood):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".%d.tmp" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("v2 %.3f %s %s\n" % (now, fingerprint(git_dir), mood))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+NO_REPO_WHY = "no pet: not a git work tree"
+
+# Every way gathering can fail, each with its own sentence. `--why` prints these.
+FAILURES = {
+    "timeout": "no pet: git did not answer inside the time budget",
+    "unavailable": "no pet: could not run git",
+    "refused": "no pet: git declined to report on this directory",
+}
+
+
+def run(argv):
+    ascii_flag = None
+    color_mode = "auto"
+    label = True
+    use_cache = True
+    mode = "line"
+    target = None
+    bench_runs = 20
+
+    if argv and argv[0] == "tests":
+        return cmd_tests(argv[1:])
+
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--dir" and i + 1 < len(argv):
+            target = argv[i + 1]
+            i += 1
+        elif arg.startswith("--dir="):
+            target = arg[6:]
+        elif arg == "--ascii":
+            ascii_flag = True
+        elif arg == "--unicode":
+            ascii_flag = False
+        elif arg == "--face-only":
+            label = False
+        elif arg == "--color" and i + 1 < len(argv):
+            color_mode = argv[i + 1]
+            i += 1
+        elif arg.startswith("--color="):
+            color_mode = arg[8:]
+        elif arg == "--no-color":
+            color_mode = "never"
+        elif arg == "--no-cache":
+            use_cache = False
+        elif arg == "--why":
+            mode = "why"
+        elif arg == "--json":
+            mode = "json"
+        elif arg == "--moods":
+            mode = "moods"
+        elif arg == "--bench":
+            mode = "bench"
+            if i + 1 < len(argv) and argv[i + 1].isdigit():
+                bench_runs = max(1, int(argv[i + 1]))
+                i += 1
+        elif arg in ("--help", "-h"):
+            sys.stdout.write(USAGE)
+            return 0
+        elif arg == "--version":
+            sys.stdout.write("repo-pet %s\n" % VERSION)
+            return 0
+        else:
+            # Unknown flags are ignored on purpose: a status line should keep working
+            # after someone upgrades their config ahead of the script.
+            pass
+        i += 1
+
+    ascii_mode = want_ascii(ascii_flag)
+    if mode == "moods":
+        return cmd_moods(ascii_mode)
+
+    if target is None:
+        target = dir_from_stdin() or os.getcwd()
+
+    found = discover(target)
+    if not found:
+        if mode == "why":
+            sys.stdout.write(NO_REPO_WHY + "\n")
+        return 0  # not a repository: print nothing, exit 0
+    root, git_dir = found
+    limits = thresholds()
+    now = time.time()
+
+    if mode == "bench":
+        return cmd_bench(root, git_dir, limits, bench_runs)
+
+    # Fast path. The cache holds only the mood name, so rendering flags still apply.
+    cache_path = os.path.join(state_home(), "cache-" + key_for(root))
+    if mode == "line" and use_cache and limits["ttl_ms"] > 0:
+        hit = read_cache(cache_path, git_dir, now, limits["ttl_ms"])
+        if hit:
+            sys.stdout.write(render(hit, ascii_mode, want_color(color_mode), label) + "\n")
+            return 0
+
+    sig = gather(root, git_dir, limits, now)
+    if not isinstance(sig, dict):
+        if mode == "why":
+            sys.stdout.write(FAILURES.get(sig, "no pet: unknown failure") + "\n")
+        return 0  # git unavailable, too slow, or unusable: print nothing, exit 0
+    mood = classify(sig, limits)
+
+    if mode == "json":
+        import json
+
+        out = dict(sig)
+        out["mood"] = mood
+        out["face"] = MOOD_INDEX[mood][1]
+        out["face_ascii"] = MOOD_INDEX[mood][2]
+        out["rule"] = MOOD_INDEX[mood][4]
+        sys.stdout.write(json.dumps(out, sort_keys=True) + "\n")
+        return 0
+
+    if mode == "why":
+        sys.stdout.write(
+            "%s %s: %s\n"
+            % (MOOD_INDEX[mood][2] if ascii_mode else MOOD_INDEX[mood][1], mood, MOOD_INDEX[mood][4])
+        )
+        return 0
+
+    if use_cache and limits["ttl_ms"] > 0:
+        save_cache(cache_path, git_dir, now, mood)
+    sys.stdout.write(render(mood, ascii_mode, want_color(color_mode), label) + "\n")
+    return 0
+
+
+def main(argv):
+    try:
+        return run(argv)
+    except SystemExit:
+        raise
+    except BaseException:
+        # Rule 1: never break a shell. Debugging is opt in.
+        if os.environ.get("REPO_PET_DEBUG"):
+            import traceback
+
+            traceback.print_exc()
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except UnicodeEncodeError:
+        # A terminal that cannot encode the face still gets a creature.
+        try:
+            sys.stdout.write("(._.)\n")
+        except Exception:
+            pass
+        sys.exit(0)

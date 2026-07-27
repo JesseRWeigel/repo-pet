@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>repo-pet mood reference</title>
+<meta name="description" content="Every mood repo-pet can show, and the exact git state that produces it.">
+<style>
+/* --------------------------------------------------------------------------
+   Tokens. The page chrome is deliberately neutral, biased a few degrees toward
+   cyan so it reads as terminal rather than office. The only saturated colour on
+   the page is the creature's current mood, which is the point of the thing.
+   -------------------------------------------------------------------------- */
+:root {
+  color-scheme: light;
+  --ground: #EDF0F0;
+  --surface: #FAFBFB;
+  --sunken: #E2E7E7;
+  --ink: #141B1B;
+  --ink-2: #4C5757;
+  --ink-3: #6B7776;
+  --rule: #CBD3D2;
+  --rule-strong: #96A2A1;
+  --accent: #0C6B6B;
+  --focus: #0C6B6B;
+  --m-red: #A72F27;
+  --m-green: #276229;
+  --m-yellow: #7A5006;
+  --m-blue: #1A5285;
+  --m-dim: #5F6B6A;
+  --shadow: 0 1px 0 rgba(20,27,27,.05);
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --ground: #101615;
+    --surface: #171E1E;
+    --sunken: #0B1010;
+    --ink: #E4EAE9;
+    --ink-2: #AAB6B5;
+    --ink-3: #869291;
+    --rule: #2A3433;
+    --rule-strong: #4C5756;
+    --accent: #5CCCC4;
+    --focus: #5CCCC4;
+    --m-red: #EE8F86;
+    --m-green: #85D189;
+    --m-yellow: #DDB157;
+    --m-blue: #8CBFEC;
+    --m-dim: #94A09F;
+    --shadow: 0 1px 0 rgba(0,0,0,.35);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ground: #101615;
+  --surface: #171E1E;
+  --sunken: #0B1010;
+  --ink: #E4EAE9;
+  --ink-2: #AAB6B5;
+  --ink-3: #869291;
+  --rule: #2A3433;
+  --rule-strong: #4C5756;
+  --accent: #5CCCC4;
+  --focus: #5CCCC4;
+  --m-red: #EE8F86;
+  --m-green: #85D189;
+  --m-yellow: #DDB157;
+  --m-blue: #8CBFEC;
+  --m-dim: #94A09F;
+  --shadow: 0 1px 0 rgba(0,0,0,.35);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --ground: #EDF0F0;
+  --surface: #FAFBFB;
+  --sunken: #E2E7E7;
+  --ink: #141B1B;
+  --ink-2: #4C5757;
+  --ink-3: #6B7776;
+  --rule: #CBD3D2;
+  --rule-strong: #96A2A1;
+  --accent: #0C6B6B;
+  --focus: #0C6B6B;
+  --m-red: #A72F27;
+  --m-green: #276229;
+  --m-yellow: #7A5006;
+  --m-blue: #1A5285;
+  --m-dim: #5F6B6A;
+  --shadow: 0 1px 0 rgba(20,27,27,.05);
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 16px;
+  line-height: 1.6;
+  overflow-x: hidden;
+}
+.wrap { max-width: 860px; margin: 0 auto; padding: 0 20px 96px; }
+
+/* ---- top bar and hero ---- */
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 16px; padding: 20px 0 0;
+}
+.wordmark {
+  font-family: var(--mono); font-size: 13px; font-weight: 600;
+  letter-spacing: .06em; color: var(--ink-2);
+}
+.themebtn {
+  font-family: var(--mono); font-size: 11px; letter-spacing: .1em;
+  text-transform: uppercase; color: var(--ink-2); background: var(--surface);
+  border: 1px solid var(--rule); border-radius: 2px; padding: 6px 11px;
+  cursor: pointer;
+}
+.themebtn:hover { border-color: var(--rule-strong); color: var(--ink); }
+
+header.hero { padding: 34px 0 26px; }
+h1 {
+  font-family: var(--mono); font-weight: 600;
+  font-size: clamp(25px, 5vw, 39px); line-height: 1.1;
+  letter-spacing: -.02em; margin: 0 0 12px; text-wrap: balance;
+}
+.lede { margin: 0; max-width: 60ch; color: var(--ink-2); font-size: 17px; }
+.lede a { color: var(--accent); }
+
+/* ---- the live status line ---- */
+.term {
+  margin: 26px 0 0; background: var(--sunken);
+  border: 1px solid var(--rule); border-radius: 4px;
+  padding: 17px 18px 15px; box-shadow: var(--shadow);
+}
+.term-label {
+  font-family: var(--mono); font-size: 10.5px; letter-spacing: .13em;
+  text-transform: uppercase; color: var(--ink-3); margin: 0 0 10px;
+}
+.term-line {
+  font-family: var(--mono); font-size: clamp(15px, 3.4vw, 20px);
+  display: flex; align-items: baseline; gap: .7ch; flex-wrap: wrap;
+}
+.term-path { color: var(--ink-3); }
+.term-pet { font-weight: 600; color: var(--mood, var(--ink)); white-space: nowrap; }
+.term-caret { color: var(--ink-3); }
+.term-why {
+  font-family: var(--mono); font-size: 12.5px; color: var(--ink-2);
+  margin: 12px 0 0; max-width: none;
+}
+.term-why b { color: var(--mood, var(--ink)); font-weight: 600; }
+
+/* ---- presets ---- */
+.presets { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 0; }
+.preset {
+  font-family: var(--mono); font-size: 12px; color: var(--ink-2);
+  background: var(--surface); border: 1px solid var(--rule);
+  border-radius: 2px; padding: 6px 10px; cursor: pointer;
+}
+.preset:hover { border-color: var(--accent); color: var(--accent); }
+
+/* ---- section headings ---- */
+h2 {
+  font-family: var(--mono); font-size: 11.5px; letter-spacing: .13em;
+  text-transform: uppercase; color: var(--ink-3); font-weight: 600;
+  margin: 46px 0 14px; padding-bottom: 8px; border-bottom: 1px solid var(--rule);
+}
+p { color: var(--ink-2); max-width: 66ch; }
+
+/* ---- controls ---- */
+.panels { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(236px, 1fr)); }
+fieldset {
+  margin: 0; border: 1px solid var(--rule); border-radius: 4px;
+  background: var(--surface); padding: 10px 14px 14px; min-width: 0;
+}
+legend {
+  font-family: var(--mono); font-size: 10.5px; letter-spacing: .12em;
+  text-transform: uppercase; color: var(--ink-3); padding: 0 6px;
+}
+.ctl { display: flex; align-items: center; gap: 10px; padding: 4px 0; min-width: 0; }
+.ctl > label { font-size: 13.5px; color: var(--ink-2); flex: 1 1 auto; min-width: 0; }
+.ctl input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); flex: none; }
+.ctl select {
+  font-family: var(--mono); font-size: 12.5px; color: var(--ink);
+  background: var(--ground); border: 1px solid var(--rule);
+  border-radius: 2px; padding: 3px 6px; max-width: 48%;
+}
+.stepper { display: flex; align-items: stretch; flex: none; }
+.stepper button {
+  font-family: var(--mono); font-size: 14px; line-height: 1; width: 26px; height: 26px;
+  color: var(--ink-2); background: var(--ground); border: 1px solid var(--rule);
+  cursor: pointer; padding: 0;
+}
+.stepper button:first-child { border-radius: 2px 0 0 2px; }
+.stepper button:last-child { border-radius: 0 2px 2px 0; border-left: 0; }
+.stepper button:hover { color: var(--accent); border-color: var(--accent); }
+.stepper output {
+  font-family: var(--mono); font-size: 13px; font-variant-numeric: tabular-nums;
+  min-width: 3.6ch; text-align: center; padding: 0 5px; color: var(--ink);
+  border-block: 1px solid var(--rule); line-height: 24px; background: var(--surface);
+}
+
+/* ---- the precedence ladder ---- */
+.ladder { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); }
+.row {
+  display: grid;
+  grid-template-columns: 2.1rem 4.4rem minmax(0, 1fr) 6.4rem;
+  gap: 1px 12px; align-items: baseline;
+  padding: 9px 6px 9px 12px; border-bottom: 1px solid var(--rule);
+  border-left: 3px solid transparent;
+}
+.row .num {
+  font-family: var(--mono); font-size: 11.5px; color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.row .face { font-family: var(--mono); font-size: 15px; color: var(--face-color, var(--ink-2)); white-space: nowrap; }
+.row .name { font-family: var(--mono); font-size: 14px; color: var(--ink); }
+.row .ascii { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); grid-column: 2; }
+.row .rule { grid-column: 3; font-size: 13.5px; color: var(--ink-2); }
+.row .chip {
+  grid-row: 1 / span 2; grid-column: 4; align-self: center; justify-self: end;
+  font-family: var(--mono); font-size: 10px; letter-spacing: .07em; text-transform: uppercase;
+  padding: 3px 7px; border-radius: 2px; border: 1px solid var(--rule);
+  color: var(--ink-3); white-space: nowrap;
+}
+.row[data-verdict="miss"] { opacity: .55; }
+.row[data-verdict="outranked"] .chip { border-style: dashed; border-color: var(--rule-strong); color: var(--ink-2); }
+.row[data-verdict="win"] {
+  background: var(--sunken); border-left-color: var(--mood, var(--accent));
+}
+.row[data-verdict="win"] .name { color: var(--mood, var(--ink)); font-weight: 600; }
+.row[data-verdict="win"] .face { color: var(--mood, var(--ink)); font-size: 17px; }
+.row[data-verdict="win"] .chip {
+  border-color: var(--mood, var(--accent)); color: var(--mood, var(--accent)); font-weight: 600;
+}
+
+/* ---- plain reference table ---- */
+.tablewrap { overflow-x: auto; }
+table { border-collapse: collapse; font-size: 13.5px; min-width: 560px; }
+th, td { text-align: left; padding: 7px 16px 7px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th {
+  font-family: var(--mono); font-size: 10px; letter-spacing: .1em;
+  text-transform: uppercase; color: var(--ink-3); font-weight: 600; white-space: nowrap;
+}
+td.mono { font-family: var(--mono); white-space: nowrap; color: var(--ink); }
+
+pre {
+  background: var(--sunken); border: 1px solid var(--rule); border-radius: 4px;
+  padding: 13px 15px; overflow-x: auto; font-family: var(--mono);
+  font-size: 12.5px; line-height: 1.55; color: var(--ink);
+}
+code { font-family: var(--mono); font-size: .9em; }
+p code, li code { background: var(--sunken); padding: 1px 5px; border-radius: 2px; }
+ul { color: var(--ink-2); padding-left: 1.1rem; max-width: 66ch; }
+li { margin: 6px 0; }
+
+footer {
+  margin-top: 54px; padding-top: 18px; border-top: 1px solid var(--rule);
+  font-size: 13.5px; color: var(--ink-3);
+}
+footer a { color: var(--accent); }
+
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+@media (max-width: 560px) {
+  .row { grid-template-columns: 1.8rem minmax(0, 1fr) 5.6rem; padding-left: 9px; }
+  .row .ascii { grid-column: 2; }
+  .row .rule { grid-column: 1 / -1; }
+  .row .chip { grid-row: 1; grid-column: 3; }
+  .ctl select { max-width: 56%; }
+  table { min-width: 460px; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="topbar">
+  <span class="wordmark">repo-pet</span>
+  <button class="themebtn" id="theme" type="button">theme</button>
+</div>
+
+<header class="hero">
+  <h1>Every mood, and the git state behind it</h1>
+  <p class="lede">repo-pet prints one line into your prompt. Which creature it prints is
+  decided by a fixed ladder of rules, read top to bottom, first match wins. Set a
+  repository state below and watch which rule takes it.
+  <a href="https://github.com/JesseRWeigel/repo-pet">Source and install instructions</a>.</p>
+
+  <div class="term">
+    <p class="term-label">your prompt, right now</p>
+    <div class="term-line">
+      <span class="term-path">~/code/widget</span>
+      <span class="term-pet" id="petface">(&#183;&#969;&#183;)</span>
+      <span class="term-caret">$</span>
+    </div>
+    <p class="term-why" aria-live="polite">
+      <b id="petname">fed</b> <span id="petrule">clean tree, commit within the last hour</span>
+    </p>
+  </div>
+
+  <div class="presets">
+    <button class="preset" type="button" data-preset="fresh">just committed</button>
+    <button class="preset" type="button" data-preset="midedit">half way through a change</button>
+    <button class="preset" type="button" data-preset="rebase">mid rebase</button>
+    <button class="preset" type="button" data-preset="conflict">merge conflict</button>
+    <button class="preset" type="button" data-preset="hoard">back from holiday</button>
+    <button class="preset" type="button" data-preset="unpushed">forgot to push</button>
+    <button class="preset" type="button" data-preset="newborn">git init, nothing yet</button>
+  </div>
+</header>
+
+<h2>Set the repository state</h2>
+<div class="panels">
+
+  <fieldset>
+    <legend>the work tree</legend>
+    <div class="ctl">
+      <label for="staged">Staged files</label>
+      <span class="stepper" data-for="staged"><button type="button" data-step="-1" aria-label="fewer staged files">&minus;</button><output id="staged">0</output><button type="button" data-step="1" aria-label="more staged files">+</button></span>
+    </div>
+    <div class="ctl">
+      <label for="unstaged">Modified, not staged</label>
+      <span class="stepper" data-for="unstaged"><button type="button" data-step="-1" aria-label="fewer modified files">&minus;</button><output id="unstaged">0</output><button type="button" data-step="1" aria-label="more modified files">+</button></span>
+    </div>
+    <div class="ctl">
+      <label for="untracked">Untracked files</label>
+      <span class="stepper" data-for="untracked"><button type="button" data-step="-1" aria-label="fewer untracked files">&minus;</button><output id="untracked">0</output><button type="button" data-step="1" aria-label="more untracked files">+</button></span>
+    </div>
+    <div class="ctl">
+      <label for="conflicts">Unmerged paths</label>
+      <span class="stepper" data-for="conflicts"><button type="button" data-step="-1" aria-label="fewer unmerged paths">&minus;</button><output id="conflicts">0</output><button type="button" data-step="1" aria-label="more unmerged paths">+</button></span>
+    </div>
+    <div class="ctl">
+      <label for="stash">Stash entries</label>
+      <span class="stepper" data-for="stash"><button type="button" data-step="-1" aria-label="fewer stash entries">&minus;</button><output id="stash">0</output><button type="button" data-step="1" aria-label="more stash entries">+</button></span>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>the branch</legend>
+    <div class="ctl">
+      <label for="ahead">Unpushed commits</label>
+      <span class="stepper" data-for="ahead"><button type="button" data-step="-1" aria-label="fewer unpushed commits">&minus;</button><output id="ahead">0</output><button type="button" data-step="1" aria-label="more unpushed commits">+</button></span>
+    </div>
+    <div class="ctl">
+      <label for="behind">Commits behind upstream</label>
+      <span class="stepper" data-for="behind"><button type="button" data-step="-1" aria-label="fewer commits behind">&minus;</button><output id="behind">0</output><button type="button" data-step="1" aria-label="more commits behind">+</button></span>
+    </div>
+    <div class="ctl">
+      <label for="on_default">On the default branch</label>
+      <input type="checkbox" id="on_default">
+    </div>
+    <div class="ctl">
+      <label for="detached">Detached HEAD</label>
+      <input type="checkbox" id="detached">
+    </div>
+    <div class="ctl">
+      <label for="in_progress">Operation in progress</label>
+      <select id="in_progress">
+        <option value="">none</option>
+        <option value="rebase">rebase</option>
+        <option value="merge">merge</option>
+        <option value="cherry-pick">cherry-pick</option>
+        <option value="revert">revert</option>
+        <option value="bisect">bisect</option>
+      </select>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>the history</legend>
+    <div class="ctl">
+      <label for="has_commits">Has any commits</label>
+      <input type="checkbox" id="has_commits" checked>
+    </div>
+    <div class="ctl">
+      <label for="hours">Hours since last commit</label>
+      <span class="stepper" data-for="hours"><button type="button" data-step="-1" aria-label="fewer hours since last commit">&minus;</button><output id="hours">0</output><button type="button" data-step="1" aria-label="more hours since last commit">+</button></span>
+    </div>
+    <div class="ctl">
+      <label for="rewritten">History rewritten just now</label>
+      <input type="checkbox" id="rewritten">
+    </div>
+    <div class="ctl">
+      <label for="tests">Recorded test result</label>
+      <select id="tests">
+        <option value="">none</option>
+        <option value="pass">pass</option>
+        <option value="fail">fail</option>
+      </select>
+    </div>
+  </fieldset>
+
+</div>
+
+<h2>The ladder</h2>
+<p>Read down. <strong>Shows</strong> is the rule that fired. <strong>Outranked</strong> means
+the rule is true of your repository too, but something above it got there first.
+<strong>No match</strong> means the rule is false right now.</p>
+
+<ol class="ladder" id="ladder"></ol>
+
+<h2>The same table, without the controls</h2>
+<p>The ASCII column is what <code>--ascii</code> prints, for terminals whose font does not
+carry the Latin-1 and Greek glyphs. Both faces are single width in every mood.</p>
+
+<div class="tablewrap">
+<table>
+  <thead>
+    <tr><th>#</th><th>Mood</th><th>Face</th><th>ASCII</th><th>Rule</th></tr>
+  </thead>
+  <tbody id="statictable"></tbody>
+</table>
+</div>
+
+<h2>Two axes carry most of it</h2>
+<ul>
+  <li><strong>Hunger tracks time since the last commit.</strong> Clean and committed within
+  the hour is <code>fed</code>. Up to three days is <code>content</code>. Past that,
+  <code>sleepy</code>. Dirty and more than a week stale is <code>sick</code>.</li>
+  <li><strong>Worry tracks unpushed commits.</strong> One to four is <code>eager</code>,
+  five or more is <code>anxious</code>. Being behind your upstream outranks both and shows
+  <code>curious</code>, because pulling comes before pushing.</li>
+  <li><strong>Everything above those is an interruption.</strong> A conflict, a half
+  finished rebase, a detached HEAD, or a rewrite in the last five minutes all jump the
+  queue, because they are states you want to notice at once.</li>
+  <li><strong>Outside a git work tree there is no creature at all.</strong> repo-pet prints
+  nothing and exits 0, so the prompt segment simply disappears.</li>
+</ul>
+
+<h2>Try it</h2>
+<pre><code>git clone https://github.com/JesseRWeigel/repo-pet
+install -m 0755 repo-pet/repo-pet ~/.local/bin/repo-pet
+
+repo-pet --moods    # this table, in your terminal
+repo-pet --why      # the rule that fired, where you are standing
+repo-pet --json     # every signal it read</code></pre>
+
+<footer>
+  <p>Part of <a href="https://github.com/JesseRWeigel/722-things-to-build">722 things to
+  build</a>. This page is written by hand and checked against the source's mood table by
+  the project's test suite, so the two cannot drift apart.</p>
+</footer>
+
+</div>
+
+<script>
+"use strict";
+
+/* The mood ladder, mirroring MOODS in the repo-pet script. The test suite asserts that
+   every name, face, ascii face, and rule string below is present in this file, and the
+   browser check compares these verdicts against the Python classifier over hundreds of
+   states, so a divergence between the two implementations is caught rather than shipped. */
+var MOODS = [
+  ["newborn", "(·_·)", "(._.)", "dim", "repository has no commits yet",
+    function (s) { return !s.has_commits; }],
+  ["conflicted", "(×_×)", "(x_x)", "red", "unmerged paths in the work tree",
+    function (s) { return s.conflicts > 0; }],
+  ["tangled", "(@_@)", "(@_@)", "red", "a rebase, merge, cherry-pick, revert, or bisect is in progress",
+    function (s) { return !!s.in_progress; }],
+  ["adrift", "(°_°)", "(o_O)", "blue", "detached HEAD",
+    function (s) { return !!s.detached; }],
+  ["dizzy", "(*_*)", "(*_*)", "red", "this branch stopped being a descendant of the tip last seen, within 5 minutes",
+    function (s) { return !!s.rewritten; }],
+  ["sick", "(·~·)", "(.~.)", "red", "uncommitted changes and no commit for 7 days",
+    function (s) { return dirty(s) > 0 && s.age !== null && s.age >= 7 * 86400; }],
+  ["buried", "(>_<)", "(>_<)", "yellow", "20 or more changed files",
+    function (s) { return dirty(s) >= 20; }],
+  ["glum", "(T_T)", "(T_T)", "red", "recorded test result is a failure",
+    function (s) { return s.tests === "fail"; }],
+  ["ecstatic", "(^ω^)", "(^o^)", "green", "recorded test pass and a clean tree",
+    function (s) { return s.tests === "pass" && dirty(s) === 0; }],
+  ["hoarding", "(¬_¬)", "(-_-;)", "yellow", "3 or more stash entries",
+    function (s) { return s.stash >= 3; }],
+  ["curious", "(o_o)", "(o_o)", "blue", "branch is behind its upstream",
+    function (s) { return s.behind > 0; }],
+  ["anxious", "(;_;)", "(;_;)", "red", "5 or more unpushed commits",
+    function (s) { return s.ahead >= 5; }],
+  ["nervous", "(·_·;)", "(._.;)", "yellow", "uncommitted changes on the default branch",
+    function (s) { return dirty(s) > 0 && !!s.on_default; }],
+  ["eager", "(^_^)", "(^_^)", "blue", "1 to 4 unpushed commits",
+    function (s) { return s.ahead > 0; }],
+  ["working", "(·o·)", "(.o.)", "yellow", "uncommitted changes",
+    function (s) { return dirty(s) > 0; }],
+  ["fed", "(·ω·)", "(.w.)", "green", "clean tree, commit within the last hour",
+    function (s) { return s.age !== null && s.age < 3600; }],
+  ["sleepy", "(-_-)", "(-_-)", "dim", "clean tree, no commit for 3 days",
+    function (s) { return s.age !== null && s.age >= 3 * 86400; }],
+  ["content", "(·-·)", "(.-.)", "green", "clean tree, last commit between 1 hour and 3 days ago",
+    function () { return true; }]
+];
+
+function dirty(s) {
+  return s.staged + s.unstaged + s.untracked + s.conflicts;
+}
+
+/* Index of the first rule that matches. The last rule is unconditional, so there is
+   always an answer. */
+function classifyIndex(s) {
+  for (var i = 0; i < MOODS.length; i++) {
+    if (MOODS[i][5](s)) { return i; }
+  }
+  return MOODS.length - 1;
+}
+
+var NUMERIC = ["staged", "unstaged", "untracked", "conflicts", "stash", "ahead", "behind", "hours"];
+var CAPS = { staged: 40, unstaged: 40, untracked: 40, conflicts: 12, stash: 8, ahead: 12, behind: 12, hours: 400 };
+var BOOLS = ["has_commits", "on_default", "detached", "rewritten"];
+var CHOICES = ["in_progress", "tests"];
+
+function blankState() {
+  return {
+    staged: 0, unstaged: 0, untracked: 0, conflicts: 0, stash: 0,
+    ahead: 0, behind: 0, hours: 0,
+    has_commits: true, on_default: false, detached: false,
+    rewritten: false, in_progress: "", tests: ""
+  };
+}
+
+var state = blankState();
+
+/* The classifier reads seconds since the last commit. The control reads hours. One
+   conversion, here, so the two implementations agree on units. */
+function signals() {
+  return {
+    staged: state.staged, unstaged: state.unstaged, untracked: state.untracked,
+    conflicts: state.conflicts, stash: state.stash,
+    ahead: state.ahead, behind: state.behind,
+    has_commits: state.has_commits, on_default: state.on_default,
+    detached: state.detached, rewritten: state.rewritten,
+    in_progress: state.in_progress || null,
+    tests: state.tests || null,
+    age: state.has_commits ? state.hours * 3600 : null
+  };
+}
+
+var ladder = document.getElementById("ladder");
+var rows = [];
+
+MOODS.forEach(function (m, i) {
+  var li = document.createElement("li");
+  li.className = "row";
+  ["num", "face", "name", "ascii", "rule", "chip"].forEach(function (cls) {
+    var span = document.createElement("span");
+    span.className = cls;
+    li.appendChild(span);
+  });
+  li.querySelector(".num").textContent = String(i + 1);
+  li.querySelector(".face").textContent = m[1];
+  li.querySelector(".name").textContent = m[0];
+  li.querySelector(".ascii").textContent = m[2];
+  li.querySelector(".rule").textContent = m[4];
+  li.style.setProperty("--face-color", "var(--m-" + m[3] + ")");
+  ladder.appendChild(li);
+  rows.push(li);
+});
+
+var tbody = document.getElementById("statictable");
+MOODS.forEach(function (m, i) {
+  var tr = document.createElement("tr");
+  [String(i + 1), m[0], m[1], m[2], m[4]].forEach(function (text, n) {
+    var td = document.createElement("td");
+    if (n >= 1 && n <= 3) { td.className = "mono"; }
+    td.textContent = text;
+    tr.appendChild(td);
+  });
+  tbody.appendChild(tr);
+});
+
+var faceEl = document.getElementById("petface");
+var nameEl = document.getElementById("petname");
+var ruleEl = document.getElementById("petrule");
+
+function render() {
+  var s = signals();
+  var winnerIndex = classifyIndex(s);
+  var winner = MOODS[winnerIndex];
+
+  document.documentElement.style.setProperty("--mood", "var(--m-" + winner[3] + ")");
+  faceEl.textContent = winner[1];
+  nameEl.textContent = winner[0];
+  ruleEl.textContent = winner[4];
+
+  for (var i = 0; i < MOODS.length; i++) {
+    var matches = MOODS[i][5](s);
+    var kind = i === winnerIndex ? "win" : (matches ? "outranked" : "miss");
+    rows[i].dataset.verdict = kind;
+    rows[i].querySelector(".chip").textContent =
+      kind === "win" ? "shows" : (kind === "outranked" ? "outranked" : "no match");
+  }
+
+  NUMERIC.forEach(function (key) { document.getElementById(key).textContent = state[key]; });
+  BOOLS.forEach(function (key) { document.getElementById(key).checked = state[key]; });
+  CHOICES.forEach(function (key) { document.getElementById(key).value = state[key]; });
+}
+
+document.querySelectorAll(".stepper").forEach(function (box) {
+  var key = box.dataset.for;
+  box.querySelectorAll("button").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      state[key] = Math.max(0, Math.min(CAPS[key], state[key] + Number(btn.dataset.step)));
+      render();
+    });
+  });
+});
+
+BOOLS.forEach(function (key) {
+  document.getElementById(key).addEventListener("change", function (e) {
+    state[key] = e.target.checked;
+    render();
+  });
+});
+
+CHOICES.forEach(function (key) {
+  document.getElementById(key).addEventListener("change", function (e) {
+    state[key] = e.target.value;
+    render();
+  });
+});
+
+var PRESETS = {
+  fresh: { hours: 0 },
+  midedit: { unstaged: 2, untracked: 1, hours: 3 },
+  rebase: { in_progress: "rebase", detached: true, hours: 5 },
+  conflict: { in_progress: "merge", conflicts: 2, hours: 6 },
+  hoard: { stash: 4, hours: 240 },
+  unpushed: { ahead: 7, hours: 30 },
+  newborn: { has_commits: false }
+};
+
+document.querySelectorAll(".preset").forEach(function (btn) {
+  btn.addEventListener("click", function () {
+    state = blankState();
+    var p = PRESETS[btn.dataset.preset] || {};
+    Object.keys(p).forEach(function (k) { state[k] = p[k]; });
+    render();
+  });
+});
+
+document.getElementById("theme").addEventListener("click", function () {
+  var root = document.documentElement;
+  var current = root.getAttribute("data-theme");
+  if (!current) {
+    current = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  root.setAttribute("data-theme", current === "dark" ? "light" : "dark");
+});
+
+/* Exposed so a checker outside the page can ask this file what it would show for a
+   given set of signals, and compare that with the Python classifier. */
+window.repoPet = {
+  moods: MOODS.map(function (m) {
+    return { name: m[0], face: m[1], ascii: m[2], color: m[3], rule: m[4] };
+  }),
+  classify: function (s) { return MOODS[classifyIndex(s)][0]; },
+  setState: function (patch) {
+    state = blankState();
+    Object.keys(patch).forEach(function (k) { state[k] = patch[k]; });
+    render();
+    return { face: faceEl.textContent, mood: nameEl.textContent };
+  }
+};
+
+render();
+</script>
+</body>
+</html>
