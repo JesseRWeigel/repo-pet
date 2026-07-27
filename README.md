@@ -88,19 +88,22 @@ number down if you want to see the parts.
 It runs on every prompt, so the whole process has to be cheap. Measured on this machine
 (WSL2, 12 cores) by `scripts/verify.sh`, which fails the build if these numbers regress:
 
-| case | median wall clock |
-|---|---|
-| 200 file repo, no cache | **17.9 ms** |
-| 200 file repo, cache hit | **13.9 ms** |
-| 4000 file repo, no cache | **35.3 ms** |
-| 4000 file repo, cache hit | **13.8 ms** |
-| the git work alone, no interpreter startup | **3.9 ms** |
+| case | median wall clock | slowest of the run |
+|---|---|---|
+| 200 file repo, cache disabled | **24.6 ms** | 32.3 ms |
+| 200 file repo, cache hit | **14.9 ms** | 22.3 ms |
+| 4000 file repo, cache disabled | **39.0 ms** | 49.7 ms |
+| 4000 file repo, cache hit | **15.1 ms** | 37.2 ms |
+| the git work alone, without interpreter startup | **2.6 ms** | |
 
-The budget asserted in the tests is 50 ms median for every cached case and for the
-normal-repo cold case. Most of the remaining time is the Python interpreter starting up,
-which is why `subprocess`, `json`, and `hashlib` are imported lazily and why the stash
-depth, the default branch, and the in-progress operation are read straight off the
-filesystem instead of by spawning more git.
+The budget is 50 ms and `scripts/verify.sh` fails if the median goes over it. The 200
+file numbers above are the ones it prints; you can see them in the pasted run under
+Status. The huge-repo row comes from `python3 scripts/measure.py --files 4000`.
+
+Roughly 12 ms of every figure above is the Python interpreter starting, which is the
+floor for a script like this. That is why `subprocess`, `json`, and `hashlib` are
+imported lazily, and why the stash depth, the default branch, and the in-progress
+operation are read straight off the filesystem rather than by spawning more git.
 
 The cold path spawns git twice: one `status --porcelain=v2 --branch` and one
 `log -1 --format=%ct`. A third call, `merge-base --is-ancestor`, runs only in the moment
@@ -142,13 +145,21 @@ It needs Python 3.8 or newer and `git`. Nothing else.
 Add to `~/.bashrc`. `PROMPT_COMMAND` recomputes the creature before each prompt.
 
 ```bash
-__repo_pet() { REPO_PET_PS1=$(repo-pet --face-only --color always); }
+__repo_pet() { REPO_PET_PS1=$(repo-pet --face-only --color never); }
 PROMPT_COMMAND="__repo_pet${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
-PS1='\[\e[2m\]${REPO_PET_PS1}\[\e[0m\] \w \$ '
+PS1='\[\e[36m\]${REPO_PET_PS1}\[\e[0m\] \w \$ '
 ```
 
-Assigning to a variable in `PROMPT_COMMAND` and expanding it in `PS1` keeps the escape
-sequences out of bash's line-length accounting.
+Use `--color never` here and let `PS1` supply the colour inside `\[ \]`. Bash decodes
+`\[` and `\]` before it expands `${REPO_PET_PS1}`, so escape codes that arrive from
+inside the variable are never marked as zero width, and readline then miscounts the
+prompt and corrupts the line when you edit a long command. The cost is that the bash
+prompt gets one fixed colour rather than the mood colour. Verified in a real bash:
+
+```
+REPO_PET_PS1=\(·ω·\)
+expanded PS1=$'\E[36m(·ω·)\E[0m repo $ '
+```
 
 ### zsh
 
@@ -159,9 +170,12 @@ setopt PROMPT_SUBST
 PROMPT='%F{242}$(repo-pet --face-only --color never)%f %~ %# '
 ```
 
-Colouring through zsh's own `%F{}` is better than letting the pet emit ANSI codes,
-because zsh then measures the prompt width correctly. Use `--color never` for that, or
-`--color always` if you would rather have the mood colours.
+Colouring through zsh's own `%F{}` keeps zsh in charge of measuring the prompt width, so
+`--color never` is the safe form here for the same reason it is in bash.
+
+This machine has no zsh installed, so this snippet is written from the documented
+behaviour of `PROMPT_SUBST` and has not been run. The bash and tmux snippets above were
+both executed. See Limitations.
 
 ### tmux
 
@@ -173,7 +187,12 @@ set -g status-right '#(cd "#{pane_current_path}" && repo-pet --color never) | %H
 ```
 
 `cd` into `pane_current_path` matters, because tmux runs status commands from the
-server's working directory and not from the pane's.
+server's working directory and not from the pane's. Verified on tmux 3.4 by attaching a
+real client and reading the drawn status bar back off its screen, which produced:
+
+```
+(·ω·) fed | 21:10
+```
 
 ### Starship
 
@@ -188,9 +207,12 @@ style = "bold purple"
 shell = ["sh", "-c"]
 ```
 
-Starship already knows when you are in a repository, but `when = true` is correct here
-because repo-pet prints nothing outside one anyway, and letting it decide keeps the
-non-repo case at a single fast process.
+`when = true` is correct here because repo-pet already prints nothing outside a
+repository, so letting it decide keeps the non-repo case at a single fast process.
+
+This machine has no starship installed. The `command` above was run on its own and
+produced `(·ω·) fed`, but the TOML block itself has not been loaded by starship. See
+Limitations.
 
 ### Claude Code status line
 
@@ -274,14 +296,106 @@ see cheaply, and greps every tracked file for home directory paths.
 
 ## Status
 
-Pasted from a real run of `bash scripts/verify.sh` on 2026-07-26.
+Pasted from a real run of `bash scripts/verify.sh`, exit code 0, on 2026-07-26.
+The port number and the temp directory names differ from run to run.
 
 ```
-VERIFY-OUTPUT-PLACEHOLDER
+== environment
+Python 3.12.3
+git version 2.43.0
+repo-pet 1.0.0
+
+== test suite
+Checking out a sibling branch moves HEAD sideways without rewriting anything. ... ok
+test_a_recorded_pass_does_not_survive_the_tree_going_dirty (test_repo_pet.TestResultMarker.test_a_recorded_pass_does_not_survive_the_tree_going_dirty) ... ok
+test_bad_usage_exits_nonzero_without_touching_the_repo (test_repo_pet.TestResultMarker.test_bad_usage_exits_nonzero_without_touching_the_repo) ... ok
+test_clear_removes_marker (test_repo_pet.TestResultMarker.test_clear_removes_marker) ... ok
+test_marker_expires (test_repo_pet.TestResultMarker.test_marker_expires) ... ok
+test_marker_lives_inside_git_dir (test_repo_pet.TestResultMarker.test_marker_lives_inside_git_dir) ... ok
+test_record_pass_then_fail (test_repo_pet.TestResultMarker.test_record_pass_then_fail) ... ok
+
+----------------------------------------------------------------------
+Ran 70 tests in 8.330s
+
+OK
+
+== runtime budget
+  repository: 200 tracked files, 25 runs each
+  cold, cache disabled   median   24.6 ms   min   21.4   max   32.3
+  warm, cache hit        median   14.9 ms   min   13.9   max   22.3
+  budget 50 ms, worst median 24.6 ms
+
+== the tests can fail
+mutate: wrote always-clean mutant to /tmp/repo-pet-verify-Z1l0zn/always-clean
+  always-clean   mutant: suite exits 1, Ran 70 tests FAILED (failures=10) 
+mutate: wrote one-mood mutant to /tmp/repo-pet-verify-Z1l0zn/one-mood
+  one-mood       mutant: suite exits 1, Ran 70 tests FAILED (failures=22) 
+
+== docs page in a real browser
+v24.13.0
+  playwright-core from ../a11y-sweep/node_modules
+  chromium: Google Chrome for Testing 145.0.7632.6 
+  served docs/ on port 43127
+  ok    server returns our page, not someone else's
+  ok    ladder rendered all 18 moods
+  ok    every ladder row has a face, an ascii face, a rule, and a status word
+  ok    exactly one row is marked as the winner
+  ok    status is carried by a word, not by colour alone
+  ok    static reference table has 18 rows
+  ok    data-theme="light" overrides a dark OS preference
+  ok    data-theme="dark" still resolves dark
+  ok    preset "fresh" shows fed
+  ok    preset "fresh" highlights the fed row
+  ok    preset "midedit" shows working
+  ok    preset "midedit" highlights the working row
+  ok    preset "rebase" shows tangled
+  ok    preset "rebase" highlights the tangled row
+  ok    preset "conflict" shows conflicted
+  ok    preset "conflict" highlights the conflicted row
+  ok    preset "hoard" shows hoarding
+  ok    preset "hoard" highlights the hoarding row
+  ok    preset "unpushed" shows anxious
+  ok    preset "unpushed" highlights the anxious row
+  ok    preset "newborn" shows newborn
+  ok    preset "newborn" highlights the newborn row
+  ok    a stepper changes both the readout and the creature
+  ok    the theme button flips the page
+  ok    collected 618 page verdicts for the cross-check
+  ok    the sampled states reach a wide spread of moods
+  ok    no horizontal document scroll at 390px
+  ok    no horizontal body scroll at 390px
+  ok    nothing pokes out past the viewport at 390px
+  ok    data-theme="dark" overrides a light OS preference
+  ok    body text clears 4.5:1 against the ground in the dark theme
+  ok    body text clears 4.5:1 against the ground in the light theme
+  ok    presets work at 390px
+  ok    the page loaded no external resources
+  ok    no uncaught JavaScript errors
+  ok    no console errors
+
+browser check passed, 36 assertions
+
+== the page agrees with the tool
+crosschecked 618 states from the browser against the Python classifier
+moods seen: adrift=34, anxious=26, buried=115, conflicted=51, content=1, curious=46, dizzy=35, eager=18, ecstatic=1, fed=4, glum=16, hoarding=54, nervous=19, newborn=42, sick=84, sleepy=5, tangled=36, working=31
+the page and the tool agree on every state
+
+== nothing private or unportable is committed
+  no /home/<user>/ or /Users/<user>/ paths in tracked files
+  no credential shaped strings in tracked files
+  every source file is tracked
+
+VERIFY OK
 ```
 
 ## Limitations
 
+- **Two of the four install recipes are untested.** The bash snippet was run in a real
+  bash and its expanded `PS1` inspected, and the tmux snippet was run on tmux 3.4 with a
+  real client attached and the drawn status bar read back. Neither zsh nor starship is
+  installed on the machine this was built on, so those two blocks are written from the
+  documented behaviour and have not been executed. The `repo-pet` command inside each
+  was run on its own and works.
 - **Speed numbers are from one machine.** WSL2 on a 12 core desktop with a warm page
   cache. A cold filesystem, a network mount, or a spinning disk will be slower. The
   budget asserted in the tests is a median, not a worst case, and the slowest of 21 runs
