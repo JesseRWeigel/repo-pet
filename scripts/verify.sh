@@ -46,9 +46,20 @@ printf 'repo-pet %s\n' "$(python3 "$ROOT/repo-pet" --version | awk '{print $2}')
 step "test suite"
 # ---------------------------------------------------------------------------
 # Real temporary git repositories, one per mood, plus the negative controls.
-python3 -m unittest discover -s "$ROOT" -p 'test_*.py' -v 2>&1 | tail -32
-TEST_STATUS="${PIPESTATUS[0]}"
-[ "$TEST_STATUS" -eq 0 ] || die "the test suite failed (exit $TEST_STATUS)"
+# Written to a log first rather than piped into tail: under `set -e -o pipefail` a
+# failing pipeline kills this script at the pipe, before the status can be read and
+# before die() can say what went wrong. The exit code was right and the message was
+# missing, which is the worst way for a verify script to fail.
+set +e
+python3 -m unittest discover -s "$ROOT" -p 'test_*.py' -v >"$WORK/tests.log" 2>&1
+TEST_STATUS=$?
+set -e
+tail -12 "$WORK/tests.log"
+if [ "$TEST_STATUS" -ne 0 ]; then
+  printf '\nfailing tests:\n' >&2
+  grep -E '^(FAIL|ERROR):' "$WORK/tests.log" >&2 || true
+  die "the test suite failed (exit $TEST_STATUS)"
+fi
 
 # ---------------------------------------------------------------------------
 step "runtime budget"
@@ -74,8 +85,8 @@ for MUTANT in always-clean one-mood; do
     tail -20 "$WORK/$MUTANT.log" >&2
     die "mutation testing found the suite cannot fail"
   fi
-  printf '  %-14s mutant: suite exits %d, %s\n' "$MUTANT" "$MUTANT_STATUS" \
-    "$(grep -oE '(FAILED \(.*\)|Ran [0-9]+ tests)' "$WORK/$MUTANT.log" | tr '\n' ' ')"
+  MUTANT_SUMMARY="$(grep -oE '(FAILED \(.*\)|Ran [0-9]+ tests)' "$WORK/$MUTANT.log" | tr '\n' ' ' || true)"
+  printf '  %-14s mutant: suite exits %d, %s\n' "$MUTANT" "$MUTANT_STATUS" "$MUTANT_SUMMARY"
 done
 
 # ---------------------------------------------------------------------------
@@ -100,7 +111,11 @@ fi
 [ -n "${REPO_PET_NODE_MODULES:-}" ] \
   || die "playwright-core not found; set REPO_PET_NODE_MODULES to a directory containing node_modules/playwright-core"
 export REPO_PET_NODE_MODULES
-printf '  playwright-core from %s\n' "$REPO_PET_NODE_MODULES/node_modules"
+# Printed relative to the project root. This line ends up pasted into the README's
+# Status section, and an absolute path there would be both private and unportable.
+printf '  playwright-core from %s\n' \
+  "$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' \
+      "$REPO_PET_NODE_MODULES/node_modules" "$ROOT")"
 
 BROWSER="$(node -e 'const{chromium}=require("playwright-core");process.stdout.write(chromium.executablePath())' \
   --input-type=commonjs 2>/dev/null || true)"
