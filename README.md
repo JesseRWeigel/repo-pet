@@ -12,7 +12,7 @@ It is a single Python file with no dependencies. It prints one short line, it ne
 writes to stderr on the normal path, it always exits 0, and it is built so that a
 broken or hanging git cannot wedge your shell.
 
-Catalog task `WEIRD-003`. Part of [thousand](https://github.com/JesseRWeigel/722-things-to-build).
+Catalog task `WEIRD-003`. Part of [722 things to build](https://github.com/JesseRWeigel/722-things-to-build).
 
 ## The point
 
