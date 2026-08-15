@@ -3,6 +3,10 @@
 A tiny creature that lives in your terminal status line and reacts to what your git
 repository is actually doing.
 
+> Measurements described here were taken on one development machine: an RTX 5090 with
+> 32 GB of VRAM, 12 cores, 48 GB of RAM, running Linux under WSL2. Numbers from your own
+> hardware will differ.
+
 ```
 $ repo-pet
 (·ω·) fed
@@ -85,7 +89,7 @@ number down if you want to see the parts.
 
 ## Speed
 
-It runs on every prompt, so the whole process has to be cheap. Measured on this machine
+It runs on every prompt, so the whole process has to be cheap. Measured on the development machine
 (WSL2, 12 cores) by `scripts/verify.sh`, which fails the build if these numbers regress:
 
 | case | median wall clock | slowest of the run |
@@ -393,7 +397,7 @@ VERIFY OK
 - **Two of the four install recipes are untested.** The bash snippet was run in a real
   bash and its expanded `PS1` inspected, and the tmux snippet was run on tmux 3.4 with a
   real client attached and the drawn status bar read back. Neither zsh nor starship is
-  installed on the machine this was built on, so those two blocks are written from the
+  installed on the development machine, so those two blocks are written from the
   documented behaviour and have not been executed. The `repo-pet` command inside each
   was run on its own and works.
 - **Speed numbers are from one machine.** WSL2 on a 12 core desktop with a warm page
