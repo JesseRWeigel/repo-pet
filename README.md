@@ -3,6 +3,8 @@
 A tiny creature that lives in your terminal status line and reacts to what your git
 repository is actually doing.
 
+**[Every mood, and the git state behind it →](https://jesserweigel.github.io/repo-pet/)**
+
 > Measurements described here were taken on one development machine: an RTX 5090 with
 > 32 GB of VRAM, 12 cores, 48 GB of RAM, running Linux under WSL2. Numbers from your own
 > hardware will differ.
